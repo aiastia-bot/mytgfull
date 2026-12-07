@@ -37,6 +37,10 @@ async def init_db():
                 created_at STRING DEFAULT CURRENT_TIMESTAMP
             );
 
+            CREATE INDEX IF NOT EXISTS idx_messages_user_id ON messages (user_id);
+            CREATE INDEX IF NOT EXISTS idx_messages_admin_msg_id
+                ON messages (admin_msg_id) WHERE admin_msg_id IS NOT NULL;
+
             CREATE TABLE IF NOT EXISTS donations (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL,
@@ -81,12 +85,12 @@ async def ensure_user(user_id: int, username: str = None, first_name: str = None
             """INSERT INTO users (user_id, username, first_name, last_name, first_seen, last_active)
                VALUES (?, ?, ?, ?, ?, ?)
                ON CONFLICT(user_id) DO UPDATE SET
-                   username = COALESCE(?, username),
-                   first_name = COALESCE(?, first_name),
-                   last_name = COALESCE(?, last_name),
-                   last_active = ?""",
-            (user_id, username, first_name, last_name, now, now,
-             username, first_name, last_name, now),
+                   username = COALESCE(excluded.username, users.username),
+                   first_name = COALESCE(excluded.first_name, users.first_name),
+                   last_name = COALESCE(excluded.last_name, users.last_name),
+                   first_seen = COALESCE(users.first_seen, excluded.first_seen),
+                   last_active = excluded.last_active""",
+            (user_id, username, first_name, last_name, now, now),
         )
         await db.commit()
     finally:
@@ -114,15 +118,16 @@ async def set_takeover(user_id: int, takeover: bool):
         await db.close()
 
 
-async def save_message(user_id: int, direction: str, content: str, admin_msg_id: int = None):
-    """保存消息记录"""
+async def save_message(user_id: int, direction: str, content: str, admin_msg_id: int | None = None) -> int:
+    """保存消息记录并返回其数据库 ID。"""
     db = await get_db()
     try:
-        await db.execute(
+        cursor = await db.execute(
             "INSERT INTO messages (user_id, direction, content, admin_msg_id) VALUES (?, ?, ?, ?)",
             (user_id, direction, content, admin_msg_id),
         )
         await db.commit()
+        return cursor.lastrowid
     finally:
         await db.close()
 
@@ -141,16 +146,14 @@ async def get_user_history(user_id: int, limit: int = 20) -> list:
         await db.close()
 
 
-async def get_chat_history_for_ai(user_id: int, max_rounds: int) -> list:
+async def get_chat_history_for_ai(user_id: int, max_rounds: int, *, before_message_id: int) -> list:
     """获取用于 AI 的对话历史（OpenAI 格式）"""
-    from bot.config import config
-
     limit = max_rounds * 2  # 每轮一问一答
     db = await get_db()
     try:
         cursor = await db.execute(
-            "SELECT direction, content FROM messages WHERE user_id = ? ORDER BY id DESC LIMIT ?",
-            (user_id, limit),
+            "SELECT direction, content FROM messages WHERE user_id = ? AND id < ? ORDER BY id DESC LIMIT ?",
+            (user_id, before_message_id, limit),
         )
         rows = await cursor.fetchall()
 
@@ -163,10 +166,6 @@ async def get_chat_history_for_ai(user_id: int, max_rounds: int) -> list:
             elif direction in ("out_ai", "out_admin"):
                 messages.append({"role": "assistant", "content": content})
 
-        # 确保不超过最大轮数
-        if len(messages) > max_rounds * 2:
-            messages = messages[-(max_rounds * 2):]
-
         return messages
     finally:
         await db.close()
@@ -177,7 +176,8 @@ async def get_all_users() -> list:
     db = await get_db()
     try:
         cursor = await db.execute(
-            "SELECT user_id, username, first_name, last_name, first_seen, last_active, is_takeover FROM users ORDER BY last_active DESC"
+            """SELECT user_id, username, first_name, last_name, first_seen, last_active, is_takeover, is_banned
+               FROM users ORDER BY last_active DESC"""
         )
         return await cursor.fetchall()
     finally:
@@ -260,15 +260,23 @@ async def is_user_banned(user_id: int) -> bool:
         await db.close()
 
 
-async def set_user_banned(user_id: int, banned: bool):
-    """封禁/解封用户"""
+async def set_user_banned(user_id: int, banned: bool) -> bool:
+    """封禁或解封用户，返回是否已写入状态。"""
     db = await get_db()
     try:
-        await db.execute(
-            "UPDATE users SET is_banned = ?, banned_at = ? WHERE user_id = ?",
-            (1 if banned else 0, datetime.now().isoformat() if banned else None, user_id),
-        )
+        if banned:
+            cursor = await db.execute(
+                """INSERT INTO users (user_id, is_banned, banned_at, first_seen, last_active)
+                   VALUES (?, 1, ?, NULL, NULL)
+                   ON CONFLICT(user_id) DO UPDATE SET is_banned = 1, banned_at = excluded.banned_at""",
+                (user_id, datetime.now().isoformat()),
+            )
+        else:
+            cursor = await db.execute(
+                "UPDATE users SET is_banned = 0, banned_at = NULL WHERE user_id = ?", (user_id,),
+            )
         await db.commit()
+        return cursor.rowcount > 0
     finally:
         await db.close()
 
@@ -354,13 +362,13 @@ async def get_last_active_user(admin_id: int) -> int | None:
         await db.close()
 
 
-async def update_message_admin_id(user_id: int, direction: str, admin_msg_id: int):
-    """更新最近一条消息的 admin_msg_id（避免重复保存消息）"""
+async def update_message_admin_id(message_id: int, admin_msg_id: int):
+    """将管理员消息关联到对应的对话记录。"""
     db = await get_db()
     try:
         await db.execute(
-            "UPDATE messages SET admin_msg_id = ? WHERE user_id = ? AND direction = ? AND id = (SELECT id FROM messages WHERE user_id = ? AND direction = ? ORDER BY id DESC LIMIT 1)",
-            (admin_msg_id, user_id, direction, user_id, direction),
+            "UPDATE messages SET admin_msg_id = ? WHERE id = ?",
+            (admin_msg_id, message_id),
         )
         await db.commit()
     finally:

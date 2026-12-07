@@ -8,7 +8,6 @@ from bot.database import (
     get_all_users,
     get_user_history,
     set_takeover,
-    is_takeover,
     get_stats,
     get_system_prompt,
     set_system_prompt,
@@ -18,7 +17,6 @@ from bot.database import (
     set_manual_unlock,
     is_user_unlocked,
     get_user_total_donated,
-    is_user_banned,
     set_user_banned,
 )
 
@@ -27,7 +25,7 @@ router = Router()
 
 def is_admin(message: Message) -> bool:
     """检查是否是管理员"""
-    return message.from_user.id == config.ADMIN_ID
+    return message.from_user is not None and message.from_user.id == config.ADMIN_ID
 
 
 async def extract_user_id(message: Message) -> int | None:
@@ -46,7 +44,9 @@ async def extract_user_id(message: Message) -> int | None:
         args = []
     if len(args) >= 2:
         try:
-            return int(args[1].strip())
+            user_id = int(args[1].strip())
+            if 0 < user_id < 2**63:
+                return user_id
         except ValueError:
             pass
 
@@ -66,10 +66,11 @@ async def cmd_users(message: Message):
 
     text = "📋 <b>用户列表</b>\n\n"
     for u in users:
-        takeover_mark = "🔴" if u[6] else "🤖"
+        status_mark = "🚫" if u["is_banned"] else ("🔴" if u["is_takeover"] else "🤖")
         username = f"@{html_module.escape(u[1])} " if u[1] else ""
         name = html_module.escape(u[2] or u[1] or "Unknown")
-        text += f'{takeover_mark} {name} {username}| <a href="tg://user?id={u[0]}">{u[0]}</a> | 末次活跃: {u[5][:16]}\n'
+        last_active = u["last_active"][:16] if u["last_active"] else "未活跃"
+        text += f'{status_mark} {name} {username}| <a href="tg://user?id={u[0]}">{u[0]}</a> | 末次活跃: {last_active}\n'
 
     await message.answer(text, parse_mode="HTML")
 
@@ -253,7 +254,10 @@ async def cmd_ban(message: Message):
         return
 
     await set_user_banned(user_id, True)
-    await message.answer(f'🚫 已封禁用户 <a href="tg://user?id={user_id}">{user_id}</a>', parse_mode="HTML")
+    await message.answer(
+        f'🚫 已封禁用户 <a href="tg://user?id={user_id}">{user_id}</a>。其新消息将停止转发。',
+        parse_mode="HTML",
+    )
 
     try:
         await message.bot.send_message(user_id, "🚫 你已被封禁，无法继续使用本 Bot。如有疑问请联系管理员。")
@@ -272,7 +276,9 @@ async def cmd_unban(message: Message):
         await message.answer("用法: 回复用户消息使用 /unban，或 /unban 用户ID")
         return
 
-    await set_user_banned(user_id, False)
+    if not await set_user_banned(user_id, False):
+        await message.answer("❌ 找不到该用户的记录，请核对用户 ID。")
+        return
     await message.answer(f'✅ 已解封用户 <a href="tg://user?id={user_id}">{user_id}</a>', parse_mode="HTML")
 
     try:
